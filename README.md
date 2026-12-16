@@ -43,13 +43,7 @@ A Gemini Pro subscription can't be used here, because Google doesn't offer that 
 
 ## Set up
 
-There's no ready-made download yet, so you build it yourself. You need Windows 10 or 11, [Rust](https://rustup.rs) and the Visual Studio C++ build tools.
-
-```powershell
-git clone https://github.com/Daniel-Geron/companion-rs
-cd companion-rs
-.\build.ps1          # makes target\release\companion.exe
-```
+**[⬇ Download the latest release](https://github.com/Daniel-Geron/companion-rs/releases/latest)**: one `companion.exe` for Windows 10 or 11 (64-bit), no installer. It isn't code-signed, so Windows SmartScreen may warn you the first time.
 
 Then open it, go to **Settings → Who you're talking to**, and either:
 
@@ -71,9 +65,16 @@ It's an AI companion, not a therapist or a medical tool.
 
 ## For developers
 
+You need [Rust](https://rustup.rs) and the Visual Studio C++ build tools.
+
 ```powershell
+git clone https://github.com/Daniel-Geron/companion-rs
+cd companion-rs
+.\build.ps1          # makes target\release\companion.exe
 .\build.ps1 test
 ```
+
+Built with a lot of help from Claude Code.
 
 | Switch | What it does |
 |---|---|

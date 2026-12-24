@@ -45,6 +45,8 @@ pub struct App {
     /// The crop editor: the whole picture, and the square being chosen.
     crop_tex: Option<egui::TextureHandle>,
     crop: crate::avatar::Crop,
+    /// When the memory box was last refreshed from the file (the memory keeper may change it).
+    memory_checked: Instant,
 }
 
 impl App {
@@ -71,6 +73,7 @@ impl App {
             page: Page::Chat,
             memory: String::new(),
             memory_saved: true,
+            memory_checked: Instant::now(),
             confirm_clear: None,
             topmost: None,
             title: String::new(),
@@ -645,6 +648,8 @@ impl App {
         egui::ScrollArea::vertical().id_salt("settings").auto_shrink([false, false]).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 7.0;
             let fw = (ui.available_width() - 130.0).clamp(120.0, 320.0);
+            // sliders as wide as the other controls, leaving room for their label
+            ui.spacing_mut().slider_width = (fw - 110.0).max(100.0);
 
             section(ui, pal, "Who you're talking to");
             ui.horizontal(|ui| {
@@ -667,6 +672,19 @@ impl App {
                 });
                 row(ui, "Volume", |ui| {
                     ui.add(egui::Slider::new(&mut self.s.volume, 0.0..=1.5).show_value(false));
+                });
+                row(ui, "Pitch", |ui| pitch_slider(ui, &mut self.s.voice_pitch));
+                row(ui, "Speaking speed", |ui| speed_slider(ui, &mut self.s.speech_speed));
+                if ui.button("Test voice").on_hover_text("Replays its last reply with these settings").clicked() {
+                    self.save_settings();
+                    let _ = self.tx.send(CoreMsg::TestVoice);
+                }
+                row(ui, "I speak", |ui| {
+                    let label = |l: &str| if l == "he-en" { "Hebrew and English" } else { "English" };
+                    egui::ComboBox::from_id_salt("gm_langs").selected_text(label(&self.s.languages)).width(fw).show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.s.languages, "en".to_string(), "English");
+                        ui.selectable_value(&mut self.s.languages, "he-en".to_string(), "Hebrew and English");
+                    });
                 });
                 row(ui, "Wait after I stop", |ui| {
                     ui.add(egui::Slider::new(&mut self.s.silence_secs, 0.4..=3.0).suffix(" s").fixed_decimals(1));
@@ -790,14 +808,8 @@ impl App {
             row(ui, "Volume", |ui| {
                 ui.add(egui::Slider::new(&mut self.s.volume, 0.0..=1.5).show_value(false));
             });
-            row(ui, "Speaking speed", |ui| {
-                // length scale: smaller is faster; show it the intuitive way round
-                let mut speed = 2.0 - self.s.speech_speed;
-                let word = if speed > 1.1 { "fast" } else if speed < 0.9 { "slow" } else { "normal" };
-                if ui.add(egui::Slider::new(&mut speed, 0.6..=1.4).show_value(false).text(word)).changed() {
-                    self.s.speech_speed = 2.0 - speed;
-                }
-            });
+            row(ui, "Pitch", |ui| pitch_slider(ui, &mut self.s.voice_pitch));
+            row(ui, "Speaking speed", |ui| speed_slider(ui, &mut self.s.speech_speed));
             if ui.button("Test voice").on_hover_text("Plays a short sample with these settings").clicked() {
                 self.save_settings();
                 let _ = self.tx.send(CoreMsg::TestVoice);
@@ -821,48 +833,70 @@ impl App {
                     ui.label(RichText::new(format!("\"{hk}\" isn't a hotkey I understand. Try something like Ctrl+Alt+Space or Ctrl+Shift+F9.")).font(font(12.0)).color(pal.danger));
                 }
             }
-            hint_text(ui, pal, "Press Talk once, speak, and it sends when you stop. Press it while it's talking to interrupt.");
+            if self.s.gemini() {
+                hint_text(ui, pal, "Mutes or unmutes your mic. Pressed while it's talking, it stops it instead.");
+            } else {
+                hint_text(ui, pal, "Press Talk once, speak, and it sends when you stop. Press it while it's talking to interrupt.");
+            }
 
-            section(ui, pal, "Check-ins");
-            row(ui, "Check in on me", |ui| {
-                let label = |m: u32| if m == 0 { "Never, only when I talk".to_string() } else { format!("After {m} quiet minutes") };
-                egui::ComboBox::from_id_salt("checkin").selected_text(label(self.s.checkin_minutes)).width(fw).show_ui(ui, |ui| {
-                    for m in [0, 10, 15, 20, 30, 45, 60] {
-                        ui.selectable_value(&mut self.s.checkin_minutes, m, label(m));
+            section(ui, pal, "Talking on its own");
+            row(ui, "Starts talking", |ui| {
+                let label = |m: u8| match m {
+                    0 => "Only when I talk",
+                    1 => "Now and then",
+                    _ => "A lot",
+                };
+                egui::ComboBox::from_id_salt("reach_out").selected_text(label(self.s.reach_out)).width(fw).show_ui(ui, |ui| {
+                    for m in [0u8, 1, 2] {
+                        ui.selectable_value(&mut self.s.reach_out, m, label(m));
                     }
                 });
             });
-            ui.add_enabled(self.s.checkin_minutes > 0, egui::Checkbox::new(&mut self.s.speak_checkins, "Say check-ins out loud"));
-            hint_text(ui, pal, "A check-in is a short, friendly message, like a friend asking how it's going. It never pops up or takes focus, and it stays quiet when you're away from the PC.");
+            if !self.s.gemini() {
+                ui.add_enabled(self.s.reach_out > 0, egui::Checkbox::new(&mut self.s.speak_checkins, "Say these out loud"));
+            }
+            hint_text(ui, pal, "Like a friend in the room, it sometimes speaks up first: adds a thought after you go quiet, asks how something you mentioned went, reacts when you open a game, or suggests a break after hours on one thing. It never pops up or takes focus, stays quiet when you're away from the PC, and in a voice call it stays quiet while you're muted.");
 
             section(ui, pal, "What it can see");
             ui.checkbox(&mut self.s.share_app, "Tell it which app or game is in front");
-            hint_text(ui, pal, "It only sees your screen when you ask: say \"look at this\", or press the eye button before sending.");
-
-            section(ui, pal, "Brain");
-            row(ui, "Model", |ui| {
-                let cur = MODELS.iter().find(|(id, _)| *id == self.s.model).map_or(self.s.model.clone(), |(_, l)| l.to_string());
-                egui::ComboBox::from_id_salt("model").selected_text(cur).width(fw).show_ui(ui, |ui| {
-                    for (id, label) in MODELS {
-                        ui.selectable_value(&mut self.s.model, id.to_string(), *label);
-                    }
-                });
-            });
-            match crate::brain::find_claude(&self.s) {
-                Some(p) => hint_text(ui, pal, &format!("Uses your Claude subscription through Claude Code ({}).", p.display())),
-                None => {
-                    ui.label(RichText::new("Claude Code wasn't found. Install it and sign in once by running `claude` in a terminal, or set its path below.").font(font(12.0)).color(pal.danger));
-                }
+            if self.s.gemini() {
+                hint_text(ui, pal, "It sees your screen only when you ask (\"look at this\") or while the eye button is on. Otherwise it just knows the name of the app or window in front, if the box above is ticked.");
+            } else {
+                hint_text(ui, pal, "It only sees your screen when you ask: say \"look at this\", or press the eye button before sending.");
             }
-            row(ui, "Claude Code path", |ui| {
-                ui.add(egui::TextEdit::singleline(&mut self.s.claude_path).desired_width(fw).hint_text("Found automatically"));
-            });
+
+            if !self.s.gemini() {
+                section(ui, pal, "Brain");
+                row(ui, "Model", |ui| {
+                    let cur = MODELS.iter().find(|(id, _)| *id == self.s.model).map_or(self.s.model.clone(), |(_, l)| l.to_string());
+                    egui::ComboBox::from_id_salt("model").selected_text(cur).width(fw).show_ui(ui, |ui| {
+                        for (id, label) in MODELS {
+                            ui.selectable_value(&mut self.s.model, id.to_string(), *label);
+                        }
+                    });
+                });
+                match crate::brain::find_claude(&self.s) {
+                    Some(p) => hint_text(ui, pal, &format!("Uses your Claude subscription through Claude Code ({}).", p.display())),
+                    None => {
+                        ui.label(RichText::new("Claude Code wasn't found. Install it and sign in once by running `claude` in a terminal, or set its path below.").font(font(12.0)).color(pal.danger));
+                    }
+                }
+                row(ui, "Claude Code path", |ui| {
+                    ui.add(egui::TextEdit::singleline(&mut self.s.claude_path).desired_width(fw).hint_text("Found automatically"));
+                });
+            }
 
             section(ui, pal, "Window");
             ui.checkbox(&mut self.s.always_on_top, "Keep on top of other windows");
 
             section(ui, pal, "What it remembers about you");
-            hint_text(ui, pal, "It adds things here as it gets to know you. You can change or delete anything.");
+            hint_text(ui, pal, "It adds things here as it gets to know you, and every so often goes over your recent chats to update it. You can change or delete anything.");
+            // the memory keeper may have updated it meanwhile; never over their own edits
+            if self.memory_saved && self.memory_checked.elapsed() > Duration::from_secs(2) {
+                self.memory_checked = Instant::now();
+                self.memory = config::load_memory();
+            }
+            ui.ctx().request_repaint_after(Duration::from_secs(2));
             let r = bidi::text_edit(ui, &mut self.memory, font(13.5), true, "memory", |t| t.desired_width(f32::INFINITY).desired_rows(5));
             if r.changed() {
                 self.memory_saved = false;
@@ -1318,6 +1352,22 @@ impl App {
     }
 }
 
+/// `length` is a length scale (smaller is faster); shown the intuitive way round.
+fn speed_slider(ui: &mut egui::Ui, length: &mut f32) {
+    let mut speed = 2.0 - *length;
+    let word = if speed > 1.1 { "fast" } else if speed < 0.9 { "slow" } else { "normal" };
+    if ui.add(egui::Slider::new(&mut speed, 0.6..=1.4).show_value(false).text(word)).changed() {
+        *length = 2.0 - speed;
+    }
+}
+
+/// Semitones up or down, for every voice; it keeps the speaking speed.
+fn pitch_slider(ui: &mut egui::Ui, st: &mut f32) {
+    let word = if st.abs() < 0.25 { "normal".to_string() } else if *st > 0.0 { format!("higher (+{st:.1})") } else { format!("deeper ({st:.1})") };
+    ui.add(egui::Slider::new(st, -4.0..=4.0).step_by(0.5).show_value(false).text(word))
+        .on_hover_text("Changes how high or deep it sounds, without changing how fast it talks");
+}
+
 /// Offscreen screenshots of the demo UI, for checking the look without opening a window:
 /// `cargo test --release ui_shots -- --ignored` writes `%TEMP%\companion-ui-*.png`.
 #[cfg(test)]
@@ -1326,6 +1376,10 @@ mod shots {
     use crate::raster::{self, Target, Textures};
 
     fn shot(name: &str, theme: egui::Theme, status: &str, talk_view: bool) {
+        shot_with(name, theme, status, |app| app.s.talk_view = talk_view, 640);
+    }
+
+    fn shot_with(name: &str, theme: egui::Theme, status: &str, setup: impl Fn(&mut super::App), h: usize) {
         unsafe {
             std::env::set_var("COMPANION_DATA", std::env::temp_dir().join("companion-rs-shots"));
             std::env::set_var("COMPANION_DEMO_STATUS", status);
@@ -1333,8 +1387,8 @@ mod shots {
         let ctx = egui::Context::default();
         let mut app = super::App::new(&ctx, true);
         ctx.set_theme(theme);
-        app.s.talk_view = talk_view;
-        let (w, h) = (900usize, 640usize);
+        setup(&mut app);
+        let w = 900usize;
         let mut tex = Textures::default();
         let mut px = vec![0u32; w * h];
         for _ in 0..6 {
@@ -1371,5 +1425,13 @@ mod shots {
         shot("dark-talk", egui::Theme::Dark, "listening", true);
         shot("light-chat", egui::Theme::Light, "speaking", false);
         shot("light-talk", egui::Theme::Light, "speaking", true);
+        let settings = |engine: &'static str| {
+            move |app: &mut super::App| {
+                app.s.engine = engine.into();
+                app.page = super::Page::Settings;
+            }
+        };
+        shot_with("settings-gemini", egui::Theme::Dark, "listening", settings("gemini"), 1500);
+        shot_with("settings-claude", egui::Theme::Light, "", settings("claude"), 1900);
     }
 }

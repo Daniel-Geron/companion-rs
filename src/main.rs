@@ -13,6 +13,7 @@ mod demo;
 mod gemini;
 mod hotkeys;
 mod memory;
+mod pitch;
 mod icon;
 mod raster;
 mod secret;
@@ -73,7 +74,18 @@ fn main() {
             memory::ping(&key);
             return;
         }
-        match memory::update(&config::Settings::load(), &key, &config::load_history(), true) {
+        // `--memorytest claude` tries the Claude Code writer even when there's a Gemini key
+        let s = config::Settings::load();
+        let writer = if flag("claude") {
+            brain::find_claude(&s).map(memory::Writer::Claude)
+        } else {
+            memory::Writer::pick(&s)
+        };
+        let Some(writer) = writer else {
+            println!("ERROR no Gemini key and no Claude Code");
+            return;
+        };
+        match memory::update(&s, &writer, &config::load_history(), true) {
             Ok(None) => println!("nothing new to read"),
             Ok(Some(_)) => {}
             Err(e) => println!("ERROR {e}"),

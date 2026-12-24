@@ -83,9 +83,13 @@ What you get:
 {lang}Your replies may be read aloud, so write numbers and short forms the way you'd say them.
 - [voice] means they said it out loud; it was transcribed, so there may be small mistakes. Answer naturally.
 - Sometimes a screenshot of their screen is attached, when they asked you to look.
-- [check-in] messages come from the app, not from them: it has been quiet for a while. If it fits, say one short, \
-friendly thing (a check-in, encouragement, or a question about what they're doing). If they're clearly busy or it \
-would interrupt, reply with exactly SKIP.
+- [check-in] messages come from the app, not from them. They're your chance to start talking on your own, like a \
+friend hanging out in the same room would. Say one or two short, casual sentences, and pick whatever fits best right \
+now: pick a thread from earlier back up, ask how something they told you about went (things in your memory count), \
+react to what they're doing, share a small thought, opinion or fun fact tied to what they're into, or, if they've \
+been at one thing for hours, a light nudge to stretch or drink some water. Vary it: don't do the same kind of thing \
+twice in a row. Never say you're \"checking in\", never mention the app or this note, and don't repeat earlier \
+check-ins. If they're clearly in the middle of something that needs focus, reply with exactly SKIP.
 
 Memory: when you learn something worth remembering for future days (their name, the games they play, projects, \
 goals, likes and dislikes), put <remember>the fact</remember> at the very end of your reply. They won't see it. \
@@ -123,11 +127,14 @@ The time now: {now}.",
     p
 }
 
-/// Which language to answer in. Mixed sentences are common ("מה ההבדל בין collected ל-managed
-/// attributes?"), and models tend to follow the last or the technical words instead of the
-/// sentence as a whole.
+/// Which language to answer in. Mixed sentences are common ("מה ההבדל בין main quest ל-side
+/// quest?"), and models tend to follow the last or the technical words instead of the sentence
+/// as a whole.
 fn language_rule(s: &Settings) -> String {
-    let main = if s.hebrew() { "Hebrew" } else { "English" };
+    if !s.hebrew() {
+        return "- Answer in the language they talk to you in.\n".into();
+    }
+    let main = "Hebrew";
     format!(
         "- They speak Hebrew and English and often mix them: English terms, names or a short English phrase inside a \
 Hebrew sentence. Answer in the language MOST of their words are in. English technical terms, names, an English \

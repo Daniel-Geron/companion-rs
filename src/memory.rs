@@ -4,6 +4,7 @@
 //! The live voice model can save facts itself (the remember tool), but in the middle of a call
 //! it hardly ever does. So this asks Gemini's ordinary text model (same API key) to merge the
 //! new conversation into the list: add what's new, update what changed, fold duplicates.
+//! Without a Gemini key it asks Claude instead, through Claude Code (a small, quick model).
 
 use crate::config::{self, Msg, Role, Settings};
 use serde_json::{Value, json};
@@ -107,7 +108,7 @@ so {name} can ask about it later).
 - Write each fact as one short line in English starting with \"- \". Put a month and year on things that change \
 (\"Dec 2026: studying for an RSA identity governance course\").
 - Merge duplicates, update facts that changed, and keep every old fact that is still true. Drop things that are \
-only about one moment (\"asked what CAD5 means\") unless they show something lasting.
+only about one moment (\"asked what an error message means\") unless they show something lasting.
 - Never store passwords, keys, addresses, or health details beyond what {user} clearly wants remembered.
 - At most {MAX_FACTS} lines. Return only the list, nothing else. If there's nothing new, return the current list as it is.
 
@@ -148,17 +149,96 @@ fn clean(reply: &str) -> String {
     out.lines().take(MAX_FACTS).map(|l| format!("{l}\n")).collect()
 }
 
+/// Who writes the updated list.
+pub enum Writer {
+    Gemini(String),
+    Claude(std::path::PathBuf),
+}
+
+impl Writer {
+    /// Gemini if there's a key, otherwise Claude Code if it's installed.
+    pub fn pick(s: &Settings) -> Option<Writer> {
+        crate::gemini::load_key().map(Writer::Gemini).or_else(|| crate::brain::find_claude(s).map(Writer::Claude))
+    }
+}
+
 /// Reads the unread conversation into memory. Returns the new memory text, or None if there
 /// was nothing to do. `dry_run` prints instead of saving.
-pub fn update(s: &Settings, key: &str, msgs: &[Msg], dry_run: bool) -> Result<Option<String>, String> {
+pub fn update(s: &Settings, writer: &Writer, msgs: &[Msg], dry_run: bool) -> Result<Option<String>, String> {
     let convo = unread(msgs);
     if convo.is_empty() {
         return Ok(None);
     }
     let last_ts = convo.iter().map(|m| m.ts).max().unwrap_or(0);
     let old = config::load_memory();
+    let text = prompt(s, &old, &convo);
+    let (m, reply) = match writer {
+        Writer::Gemini(key) => ask_gemini(key, &text)?,
+        Writer::Claude(exe) => ("claude haiku".to_string(), ask_claude(exe, &text)?),
+    };
+    let new = clean(&reply);
+    // a safety net against a bad answer wiping the memory
+    let (old_n, new_n) = (old.lines().filter(|l| !l.trim().is_empty()).count(), new.lines().count());
+    if new_n == 0 || (old_n >= 6 && new_n * 2 < old_n) {
+        return Err(format!("the memory update looked wrong ({old_n} facts became {new_n}), so it was skipped"));
+    }
+    if dry_run {
+        println!("model: {m}\n--- memory now ---\n{old}\n--- would become ---\n{new}");
+        return Ok(Some(new));
+    }
+    if !old.trim().is_empty() {
+        let _ = std::fs::write(config::data_dir().join("memory.bak.txt"), &old);
+    }
+    config::save_memory(&new);
+    save_state(&State { last_ts });
+    Ok(Some(new))
+}
+
+/// One Claude Code run with no tools, settings or history: the prompt in, the text out.
+fn ask_claude(exe: &std::path::Path, prompt: &str) -> Result<String, String> {
+    use std::io::{Read, Write};
+    use std::os::windows::process::CommandExt;
+    let cwd = config::data_dir().join("brain");
+    let _ = std::fs::create_dir_all(&cwd);
+    let mut child = std::process::Command::new(exe)
+        .current_dir(&cwd)
+        .args(["-p", "--output-format", "text", "--model", "haiku", "--tools", "", "--setting-sources", ""])
+        .args(["--strict-mcp-config", "--disable-slash-commands", "--no-session-persistence"])
+        .env_remove("ANTHROPIC_API_KEY")
+        .env_remove("CLAUDECODE")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .creation_flags(0x0800_0000)
+        .spawn()
+        .map_err(|e| format!("Claude Code didn't start: {e}"))?;
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(prompt.as_bytes()).map_err(|e| e.to_string())?;
+    drop(stdin);
+    let mut stdout = child.stdout.take().unwrap();
+    let reader = std::thread::spawn(move || {
+        let mut out = String::new();
+        let _ = stdout.read_to_string(&mut out);
+        out
+    });
+    let t = std::time::Instant::now();
+    loop {
+        if let Some(st) = child.try_wait().map_err(|e| e.to_string())? {
+            let out = reader.join().unwrap_or_default();
+            return if st.success() { Ok(out) } else { Err(format!("Claude Code stopped ({st})")) };
+        }
+        if t.elapsed() > std::time::Duration::from_secs(120) {
+            let _ = child.kill();
+            return Err("Claude Code took too long".into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+}
+
+/// The Gemini text models in turn until one answers: (model, reply text).
+fn ask_gemini(key: &str, prompt: &str) -> Result<(String, String), String> {
     let body = json!({
-        "contents": [{"role": "user", "parts": [{"text": prompt(s, &old, &convo)}]}],
+        "contents": [{"role": "user", "parts": [{"text": prompt}]}],
         "generationConfig": {"temperature": 0.3},
     })
     .to_string();
@@ -184,22 +264,7 @@ pub fn update(s: &Settings, key: &str, msgs: &[Msg], dry_run: bool) -> Result<Op
         .as_array()
         .map(|a| a.iter().filter_map(|p| p["text"].as_str()).collect())
         .unwrap_or_default();
-    let new = clean(&reply);
-    // a safety net against a bad answer wiping the memory
-    let (old_n, new_n) = (old.lines().filter(|l| !l.trim().is_empty()).count(), new.lines().count());
-    if new_n == 0 || (old_n >= 6 && new_n * 2 < old_n) {
-        return Err(format!("the memory update looked wrong ({old_n} facts became {new_n}), so it was skipped"));
-    }
-    if dry_run {
-        println!("model: {m}\n--- memory now ---\n{old}\n--- would become ---\n{new}");
-        return Ok(Some(new));
-    }
-    if !old.trim().is_empty() {
-        let _ = std::fs::write(config::data_dir().join("memory.bak.txt"), &old);
-    }
-    config::save_memory(&new);
-    save_state(&State { last_ts });
-    Ok(Some(new))
+    Ok((m, reply))
 }
 
 /// `--memorytest ping`: a tiny request to each model, to tell an outage from a bad request.
@@ -235,10 +300,10 @@ pub fn ping(key: &str) {
 mod tests {
     #[test]
     fn cleans_lists() {
-        let r = "Here you go:\n```\n- Plays Hell Maiden\n* Studies RSA\n• Has a cat\n```";
+        let r = "Here you go:\n```\n- Plays chess\n* Studies Spanish\n• Has a cat\n```";
         let c = super::clean(r);
-        assert!(c.contains("- Plays Hell Maiden\n"));
-        assert!(c.contains("- Studies RSA\n"));
+        assert!(c.contains("- Plays chess\n"));
+        assert!(c.contains("- Studies Spanish\n"));
         assert!(c.contains("- Has a cat\n"));
         assert!(!c.contains("```"));
         assert!(!c.contains("Here you go"));

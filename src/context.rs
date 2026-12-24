@@ -33,8 +33,24 @@ fn wide_to_string(w: &[u16]) -> String {
     String::from_utf16_lossy(w)
 }
 
+/// The last window in front that wasn't ours, for screenshots taken while they're in our window.
+static LAST_FRONT: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+/// The window they're working in: the one in front, or the last one before they clicked ours.
+pub fn working_window() -> isize {
+    foreground().map_or_else(|| LAST_FRONT.load(Ordering::Relaxed), |f| f.hwnd)
+}
+
 /// The window in front, unless it's ours or the desktop.
 pub fn foreground() -> Option<Front> {
+    let f = foreground_raw();
+    if let Some(f) = &f {
+        LAST_FRONT.store(f.hwnd, Ordering::Relaxed);
+    }
+    f
+}
+
+fn foreground_raw() -> Option<Front> {
     unsafe {
         let h = GetForegroundWindow();
         if h.is_null() {

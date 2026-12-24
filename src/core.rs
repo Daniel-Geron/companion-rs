@@ -8,7 +8,7 @@ use crate::context::{self, Front};
 use crate::gemini::{Live, LiveEvent};
 use crate::hotkeys::{self, Hotkeys};
 use crate::voice::{self, Rec, Speaker, Stt};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
@@ -114,6 +114,7 @@ pub struct Core {
     front: Option<Front>,
     front_since: Instant,
     last_talk: Instant,
+    reach: Reach,
     last_front_check: Instant,
     setting_up: bool,
     demo: bool,
@@ -130,6 +131,9 @@ pub struct Core {
     /// The memory keeper is running / last tried.
     memory_busy: bool,
     memory_tried: Option<Instant>,
+    live_restart_after_clear: bool,
+    /// The app Gemini was last told they're in (and when), so it knows without a screenshot.
+    told_app: Option<(String, Instant)>,
 }
 
 pub fn start(ctx: egui::Context, demo: bool) -> (Arc<Mutex<Shared>>, Sender<CoreMsg>) {
@@ -152,7 +156,8 @@ pub fn start(ctx: egui::Context, demo: bool) -> (Arc<Mutex<Shared>>, Sender<Core
         sharing: false,
         live_stopped: false,
     }));
-    let hk = Hotkeys::start(s.talk_hotkey.clone(), s.show_hotkey.clone(), tx.clone());
+    // demo mode runs next to the real app, which already owns the hotkeys
+    let hk = (!demo).then(|| Hotkeys::start(s.talk_hotkey.clone(), s.show_hotkey.clone(), tx.clone()));
     let mut core = Core {
         rx,
         tx: tx.clone(),
@@ -167,10 +172,11 @@ pub fn start(ctx: egui::Context, demo: bool) -> (Arc<Mutex<Shared>>, Sender<Core
         stt: Arc::new(Mutex::new(None)),
         rec: None,
         speaker: None,
-        hotkeys: Some(hk),
+        hotkeys: hk,
         front: None,
         front_since: Instant::now(),
         last_talk: Instant::now(),
+        reach: Reach::new(),
         last_front_check: Instant::now() - Duration::from_secs(5),
         setting_up: false,
         demo,
@@ -183,6 +189,8 @@ pub fn start(ctx: egui::Context, demo: bool) -> (Arc<Mutex<Shared>>, Sender<Core
         last_look: None,
         memory_busy: false,
         memory_tried: None,
+        live_restart_after_clear: false,
+        told_app: None,
     };
     std::thread::spawn(move || {
         core.start_live();
@@ -289,16 +297,32 @@ impl Core {
                 self.brain = None;
                 self.turn = None;
                 self.queue.clear();
+                // a call in progress would still remember it all: start it fresh
+                if self.live.is_some() {
+                    self.stop_live();
+                    self.live_stopped = false;
+                    self.live_restart_after_clear = true;
+                }
                 let mut sh = self.sh();
                 sh.msgs.clear();
                 sh.partial.clear();
                 config::save_history(&sh.msgs);
                 drop(sh);
+                if std::mem::take(&mut self.live_restart_after_clear) {
+                    self.start_live();
+                }
                 self.repaint();
             }
             CoreMsg::RestartBrain => {
                 if self.turn.is_none() {
                     self.brain = None;
+                }
+                // they edited the memory: a call in progress learns it now
+                if let Some(l) = &self.live {
+                    let mem = config::load_memory();
+                    l.send_note(&format!(
+                        "[note from the app, not from them: they just edited what you remember about them. This is the whole list now; forget anything that isn't on it. Don't mention this note.]\n{mem}"
+                    ));
                 }
             }
             CoreMsg::SetupVoice => self.setup_voice(),
@@ -319,6 +343,12 @@ impl Core {
                 }
             }
             CoreMsg::Hint(h) => self.hint(&h),
+            CoreMsg::TestVoice if self.s.gemini() => {
+                let played = self.live.as_ref().is_some_and(|l| l.replay_last());
+                if !played {
+                    self.hint("Talk with it for a moment first: this replays its last reply with your settings.");
+                }
+            }
             CoreMsg::TestVoice => {
                 let hebrew = self.s.hebrew();
                 let sp = self.speaker();
@@ -369,6 +399,7 @@ impl Core {
         }
         let live_restart = s.engine != self.s.engine
             || s.gemini_voice != self.s.gemini_voice
+            || s.languages != self.s.languages
             || s.headphones != self.s.headphones
             || s.silence_secs != self.s.silence_secs
             || s.name != self.s.name
@@ -376,7 +407,7 @@ impl Core {
             || s.about_you != self.s.about_you
             || s.personality_text() != self.s.personality_text();
         if let Some(l) = &self.live {
-            l.set_volume(s.volume);
+            l.set_voice(&s);
         }
         let files_changed = !s.gemini() && (s.voice != self.s.voice || s.languages != self.s.languages);
         s.save();
@@ -678,6 +709,7 @@ impl Core {
         })));
         self.live_connected = false;
         self.live_speaking = false;
+        self.told_app = None;
         let mut sh = self.sh();
         sh.live_stopped = false;
         sh.sharing = false;
@@ -745,6 +777,7 @@ impl Core {
             LiveEvent::Speaking(b) => self.live_speaking = b,
             LiveEvent::Remember(f) => config::remember(&[f]),
             LiveEvent::TurnDone(user, model, interrupted) => {
+                let reach_reply = user.is_empty() && !model.is_empty() && std::mem::take(&mut self.reach.live_pending);
                 let sharing = self.live.as_ref().is_some_and(|l| l.sharing.load(Ordering::SeqCst));
                 let mut sh = self.sh();
                 if !user.is_empty() {
@@ -755,7 +788,9 @@ impl Core {
                 }
                 if !model.is_empty() {
                     let text = if interrupted { format!("{model}\u{2026}") } else { model };
-                    sh.msgs.push(Msg::new(Role::Buddy, text));
+                    let mut m = Msg::new(Role::Buddy, text);
+                    m.checkin = reach_reply;
+                    sh.msgs.push(m);
                     sh.unread = true;
                 }
                 sh.partial.clear();
@@ -841,12 +876,33 @@ impl Core {
         if changed {
             self.repaint();
         }
-        self.maybe_check_in(status);
+        self.maybe_reach_out(status);
         self.maybe_update_memory(status);
+        self.maybe_tell_app();
     }
 
-    /// After a few quiet minutes, reads the new conversation into memory (needs a Gemini key,
-    /// whichever engine is in use). At most once every 10 minutes.
+    /// In a call, Gemini only knows what's on screen when it gets a picture. Like Claude mode's
+    /// [Now: ...] line, this quietly tells it when they settle into another app (no reply).
+    fn maybe_tell_app(&mut self) {
+        if !self.s.share_app || !self.live_connected || self.front_since.elapsed() < Duration::from_secs(20) {
+            return;
+        }
+        let Some(l) = &self.live else { return };
+        let Some(f) = &self.front else { return };
+        let exe = f.exe.to_lowercase();
+        if exe.is_empty() || boring_app(&exe) || self.told_app.as_ref().is_some_and(|(e, _)| *e == exe) {
+            return;
+        }
+        // not more than once a minute, however often they switch
+        if self.told_app.as_ref().is_some_and(|(_, t)| t.elapsed() < Duration::from_secs(60)) {
+            return;
+        }
+        l.send_note(&format!("[note from the app, not from them: they're now in {}. No need to react to this.]", f.describe()));
+        self.told_app = Some((exe, Instant::now()));
+    }
+
+    /// After a few quiet minutes, reads the new conversation into memory (with Gemini if there's
+    /// a key, otherwise Claude Code). At most once every 10 minutes.
     fn maybe_update_memory(&mut self, status: Status) {
         if self.demo || self.memory_busy || self.last_talk.elapsed() < Duration::from_secs(180) {
             return;
@@ -861,39 +917,117 @@ impl Core {
         if !crate::memory::due(&msgs) {
             return;
         }
-        let Some(key) = crate::gemini::load_key() else { return };
+        let Some(writer) = crate::memory::Writer::pick(&self.s) else { return };
         self.memory_busy = true;
         self.memory_tried = Some(Instant::now());
         let (s, tx) = (self.s.clone(), self.tx.clone());
         std::thread::spawn(move || {
-            let r = crate::memory::update(&s, &key, &msgs, false).map(|m| m.unwrap_or_default());
+            let r = crate::memory::update(&s, &writer, &msgs, false).map(|m| m.unwrap_or_default());
             let _ = tx.send(CoreMsg::MemoryUpdated(r));
         });
     }
 
-    fn maybe_check_in(&mut self, status: Status) {
-        let mins = self.s.checkin_minutes;
-        let idle = matches!(status, Status::Idle) || (self.s.gemini() && status == Status::Listening && self.sh().user_partial.is_empty());
-        if mins == 0 || !idle || !self.queue.is_empty() {
+    /// Starts talking on its own now and then, like a friend in the same room: a follow-up
+    /// thought after they go quiet, a reaction when they open something new, a break nudge after
+    /// hours on one thing, or just something to say after a long quiet stretch. Timings are
+    /// randomized so it never feels like a timer.
+    fn maybe_reach_out(&mut self, status: Status) {
+        let level = self.s.reach_out;
+        if level == 0 || self.demo || !self.queue.is_empty() || self.turn.is_some() {
             return;
         }
-        if self.last_talk.elapsed() < Duration::from_secs(mins as u64 * 60) {
+        let msgs_len = self.sh().msgs.len();
+        if self.reach.seen_len == usize::MAX {
+            // history from before this launch: nothing to follow up on
+            self.reach.seen_len = msgs_len;
+        } else if msgs_len != self.reach.seen_len {
+            self.reach.seen_len = msgs_len;
+            let last = self.sh().msgs.last().map(|m| (m.role, m.checkin, m.text.trim_end().ends_with('?')));
+            match last {
+                Some((Role::User, ..)) => {
+                    self.reach.follow_at = None;
+                    self.reach.lull = self.reach.roll_lull(level);
+                }
+                // their friend just said something (not a question they still owe an answer to):
+                // maybe add to it if they go quiet
+                Some((Role::Buddy, false, false)) => {
+                    let (chance, lo, hi) = if level >= 2 { (0.55, 30, 75) } else { (0.3, 45, 100) };
+                    self.reach.follow_at = (self.reach.rand() < chance).then(|| Duration::from_secs(self.reach.between(lo, hi)));
+                }
+                _ => self.reach.follow_at = None,
+            }
+        }
+
+        let gemini = self.s.gemini();
+        let idle = match status {
+            Status::Idle => !gemini,
+            Status::Listening => gemini && self.sh().user_partial.is_empty(),
+            _ => false,
+        };
+        if !idle {
             return;
         }
-        self.last_talk = Instant::now();
-        // they've walked away from the PC: don't talk to an empty room
+        if gemini && !self.live.as_ref().is_some_and(|l| self.live_connected && !l.muted.load(Ordering::SeqCst)) {
+            return;
+        }
+        // away from the PC: don't talk to an empty room (a game controller doesn't count as
+        // input to Windows, so this is generous)
         if idle_secs() > 10 * 60 {
             return;
         }
-        self.refresh_front();
+        let quiet = self.last_talk.elapsed();
+        let since_reach = self.reach.last.map_or(Duration::MAX, |t| t.elapsed());
+        let min_gap = Duration::from_secs(if level >= 2 { 3 * 60 } else { 8 * 60 });
+
         let front = self.front.as_ref().map(|f| f.describe()).unwrap_or_else(|| "unknown".into());
-        let for_mins = self.front_since.elapsed().as_secs() / 60;
-        let text = format!("[check-in] It's been about {mins} minutes since you last talked. They're in: {front} (for about {for_mins} minutes).");
-        if self.s.gemini() {
-            if let Some(l) = &self.live {
-                if !l.muted.load(Ordering::SeqCst) {
-                    l.send_text(&format!("{text} Say one short friendly thing, or nothing at all if they seem busy."));
+        let exe = self.front.as_ref().map(|f| f.exe.to_lowercase()).unwrap_or_default();
+        let in_app = self.front_since.elapsed();
+        let in_mins = in_app.as_secs() / 60;
+
+        let mut reason = None;
+        if let Some(at) = self.reach.follow_at {
+            if quiet >= at && since_reach > Duration::from_secs(90) {
+                self.reach.follow_at = None;
+                reason = Some("They went quiet after your last reply. If you've got something to add (a follow-up thought, a \
+related question, a joke), say it; otherwise bring up something else."
+                    .to_string());
+            }
+        }
+        if reason.is_none() && since_reach >= min_gap && quiet > Duration::from_secs(60) {
+            if self.reach.stretch_for != Some(self.front_since) && in_app >= Duration::from_secs(if level >= 2 { 60 } else { 100 } * 60) {
+                self.reach.stretch_for = Some(self.front_since);
+                reason = Some(format!("They've been in the same app for about {in_mins} minutes straight."));
+            } else if self.s.share_app
+                && !exe.is_empty()
+                && !boring_app(&exe)
+                && in_app >= Duration::from_secs(90)
+                && in_app < Duration::from_secs(10 * 60)
+                && self.reach.app_for != Some(self.front_since)
+            {
+                self.reach.app_for = Some(self.front_since);
+                let fresh = self.reach.apps.get(&exe).is_none_or(|t| t.elapsed() > Duration::from_secs(3 * 3600));
+                if fresh {
+                    self.reach.apps.insert(exe.clone(), Instant::now());
+                    if self.reach.rand() < if level >= 2 { 0.8 } else { 0.45 } {
+                        reason = Some(format!("They just opened {front}."));
+                    }
                 }
+            } else if quiet >= self.reach.lull {
+                reason = Some(format!("It's been quiet for about {} minutes.", quiet.as_secs() / 60));
+            }
+        }
+        let Some(reason) = reason else { return };
+        self.reach.last = Some(Instant::now());
+        self.reach.lull = self.reach.roll_lull(level);
+        self.last_talk = Instant::now();
+
+        let now = chrono::Local::now().format("%A %H:%M");
+        let place = if self.s.share_app { format!(" They're in: {front} (for about {in_mins} minutes).") } else { String::new() };
+        let text = format!("[check-in] {reason}{place} It's {now} for them.");
+        if gemini {
+            if let Some(l) = &self.live {
+                self.reach.live_pending = true;
+                l.send_text(&text);
             }
             return;
         }
@@ -901,6 +1035,67 @@ impl Core {
         self.queue.push_back(Queued { text, image: None, checkin: true });
         self.pump();
     }
+}
+
+/// What `maybe_reach_out` remembers between ticks.
+struct Reach {
+    last: Option<Instant>,
+    /// how long a quiet stretch has to be before it says something
+    lull: Duration,
+    /// after its own reply: maybe add something if they stay quiet this long
+    follow_at: Option<Duration>,
+    seen_len: usize,
+    /// the app stretch (by its start time) it already reacted to / nudged about
+    app_for: Option<Instant>,
+    stretch_for: Option<Instant>,
+    /// apps it reacted to lately, so it doesn't comment on the same game every time
+    apps: HashMap<String, Instant>,
+    live_pending: bool,
+    seed: u64,
+}
+
+impl Reach {
+    fn new() -> Reach {
+        let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64) | 1;
+        let mut r = Reach {
+            last: None,
+            lull: Duration::MAX,
+            follow_at: None,
+            seen_len: usize::MAX,
+            app_for: None,
+            stretch_for: None,
+            apps: HashMap::new(),
+            live_pending: false,
+            seed,
+        };
+        r.lull = r.roll_lull(1);
+        r
+    }
+    /// 0..1
+    fn rand(&mut self) -> f64 {
+        self.seed ^= self.seed << 13;
+        self.seed ^= self.seed >> 7;
+        self.seed ^= self.seed << 17;
+        (self.seed >> 11) as f64 / (1u64 << 53) as f64
+    }
+    fn between(&mut self, lo: u64, hi: u64) -> u64 {
+        lo + (self.rand() * (hi - lo) as f64) as u64
+    }
+    fn roll_lull(&mut self, level: u8) -> Duration {
+        let (lo, hi) = if level >= 2 { (5, 12) } else { (15, 35) };
+        Duration::from_secs(self.between(lo * 60, hi * 60))
+    }
+}
+
+/// Windows and tools not worth reacting to when they come to the front.
+fn boring_app(exe: &str) -> bool {
+    const SKIP: &[&str] = &[
+        "explorer.exe", "companion.exe", "searchhost.exe", "startmenuexperiencehost.exe", "shellexperiencehost.exe",
+        "lockapp.exe", "taskmgr.exe", "applicationframehost.exe", "systemsettings.exe", "textinputhost.exe",
+        "rundll32.exe", "dllhost.exe", "consent.exe", "openwith.exe", "pickerhost.exe", "snippingtool.exe",
+        "screenclippinghost.exe", "steamwebhelper.exe",
+    ];
+    SKIP.contains(&exe)
 }
 
 /// The reply without a `<remember>` tag (or the start of one) at the end.
@@ -947,5 +1142,21 @@ mod tests {
         assert_eq!(super::visible_part("Nice one! <rem"), "Nice one!");
         assert_eq!(super::visible_part("Nice one! <remember>x</remember>"), "Nice one!");
         assert_eq!(super::visible_part("a < b"), "a < b");
+    }
+    #[test]
+    fn reach_timings_vary() {
+        let mut r = super::Reach::new();
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..200 {
+            let a = r.roll_lull(1).as_secs();
+            assert!((15 * 60..35 * 60).contains(&a));
+            let b = r.roll_lull(2).as_secs();
+            assert!((5 * 60..12 * 60).contains(&b));
+            let x = r.rand();
+            assert!((0.0..1.0).contains(&x));
+            seen.insert(a / 60);
+        }
+        assert!(seen.len() > 10, "lulls should spread out, got {seen:?}");
+        assert!(super::boring_app("explorer.exe") && !super::boring_app("hellmaiden.exe"));
     }
 }

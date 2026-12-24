@@ -56,10 +56,13 @@ pub struct Settings {
     pub volume: f32,
     /// 0.7 (fast) ..= 1.4 (slow)
     pub speech_speed: f32,
+    /// Semitones up or down, for every voice.
+    pub voice_pitch: f32,
     pub talk_hotkey: String,
     pub show_hotkey: String,
     /// Minutes of quiet before it checks in; 0 = never.
-    pub checkin_minutes: u32,
+    /// How often it starts talking on its own: 0 only when I talk, 1 now and then, 2 a lot.
+    pub reach_out: u8,
     pub speak_checkins: bool,
     /// Tell it which app/window is in front.
     pub share_app: bool,
@@ -100,9 +103,10 @@ impl Default for Settings {
             voice: VOICES[0].0.into(),
             volume: 0.8,
             speech_speed: 1.0,
+            voice_pitch: 0.0,
             talk_hotkey: "Ctrl+Alt+Space".into(),
             show_hotkey: "Ctrl+Alt+C".into(),
-            checkin_minutes: 0,
+            reach_out: 1,
             speak_checkins: false,
             share_app: true,
             always_on_top: false,

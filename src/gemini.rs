@@ -31,6 +31,24 @@ pub const VOICES: &[(&str, &str)] = &[
     ("Charon", "Charon (informative, male)"),
     ("Fenrir", "Fenrir (excitable, male)"),
     ("Orus", "Orus (firm, male)"),
+    ("Sulafat", "Sulafat (warm)"),
+    ("Achird", "Achird (friendly)"),
+    ("Zubenelgenubi", "Zubenelgenubi (casual)"),
+    ("Umbriel", "Umbriel (easy-going)"),
+    ("Callirrhoe", "Callirrhoe (easy-going)"),
+    ("Vindemiatrix", "Vindemiatrix (gentle)"),
+    ("Achernar", "Achernar (soft)"),
+    ("Despina", "Despina (smooth)"),
+    ("Algieba", "Algieba (smooth)"),
+    ("Laomedeia", "Laomedeia (upbeat)"),
+    ("Sadachbia", "Sadachbia (lively)"),
+    ("Autonoe", "Autonoe (bright)"),
+    ("Enceladus", "Enceladus (breathy)"),
+    ("Iapetus", "Iapetus (clear)"),
+    ("Erinome", "Erinome (clear)"),
+    ("Algenib", "Algenib (gravelly)"),
+    ("Gacrux", "Gacrux (mature)"),
+    ("Schedar", "Schedar (even)"),
 ];
 
 pub fn load_key() -> Option<String> {
@@ -69,6 +87,8 @@ pub struct Live {
     pub muted: Arc<AtomicBool>,
     pub sharing: Arc<AtomicBool>,
     player: crate::voice::Player,
+    /// The last reply's audio as it came in, so Settings can replay it with a new pitch/speed.
+    last_reply: Arc<std::sync::Mutex<Vec<f32>>>,
 }
 
 impl Live {
@@ -78,7 +98,8 @@ impl Live {
         let muted = Arc::new(AtomicBool::new(false));
         let sharing = Arc::new(AtomicBool::new(false));
         let player = crate::voice::Player::new();
-        player.set_volume(s.volume);
+        apply_voice(&player, s);
+        let last_reply = Arc::new(std::sync::Mutex::new(Vec::new()));
         let model_speaking = Arc::new(AtomicBool::new(false));
         let ready = Arc::new(AtomicBool::new(false));
 
@@ -126,9 +147,9 @@ impl Live {
         }
 
         let setup = setup_message(s, history);
-        let (stop2, player2, ready2) = (stop.clone(), player.clone(), ready.clone());
-        std::thread::spawn(move || run(key, setup, out_rx, stop2, ready2, model_speaking, player2, events));
-        Live { out: out_tx, stop, muted, sharing, player }
+        let (stop2, player2, ready2, last2) = (stop.clone(), player.clone(), ready.clone(), last_reply.clone());
+        std::thread::spawn(move || run(key, setup, out_rx, stop2, ready2, model_speaking, player2, last2, events));
+        Live { out: out_tx, stop, muted, sharing, player, last_reply }
     }
 
     pub fn send_text(&self, text: &str) {
@@ -157,9 +178,28 @@ impl Live {
         self.player.busy()
     }
 
-    pub fn set_volume(&self, v: f32) {
-        self.player.set_volume(v);
+    /// Volume, pitch and speed from the settings (muted if replies shouldn't be heard).
+    pub fn set_voice(&self, s: &Settings) {
+        apply_voice(&self.player, s);
     }
+
+    /// Plays the last reply again with the current voice settings. False if there's none yet.
+    pub fn replay_last(&self) -> bool {
+        let a = self.last_reply.lock().unwrap().clone();
+        if a.is_empty() {
+            return false;
+        }
+        self.player.clear();
+        self.player.push(a);
+        true
+    }
+}
+
+fn apply_voice(player: &crate::voice::Player, s: &Settings) {
+    player.set_volume(if s.speak_replies { s.volume } else { 0.0 });
+    player.set_pitch(s.voice_pitch);
+    // speech_speed is a length scale (smaller is faster)
+    player.set_tempo(1.0 / s.speech_speed.clamp(0.6, 1.6));
 }
 
 impl Drop for Live {
@@ -171,7 +211,7 @@ impl Drop for Live {
 }
 
 fn send_frame(out: &Sender<Out>) {
-    let hwnd = crate::context::foreground().map_or(0, |f| f.hwnd);
+    let hwnd = crate::context::working_window();
     if let Some(jpeg) = crate::context::screenshot_sized(hwnd, 1280) {
         let _ = out.send(Out::Json(json!({"realtimeInput": {"video": {"data": jpeg, "mimeType": "image/jpeg"}}}).to_string()));
     }
@@ -191,7 +231,10 @@ How you sound: talk like a real person, not a narrator. Your pace changes with w
 brighter when you're excited or joking, slower when you're explaining something or being supportive, a short pause \
 before a punchline or after a big moment. Let sentences breathe, with natural little pauses between thoughts, and \
 an occasional casual filler or trailing off (\"hmm\", \"I mean\", \"wait\", or in Hebrew \"אממ\", \"כאילו\", \"רגע\") \
-when it fits, without overdoing it. Don't read everything at one even speed and tone.",
+when it fits, without overdoing it. Don't read everything at one even speed and tone.
+
+[check-in] notes are your cue to start talking on your own. Never say SKIP out loud: if they seem busy, keep it to \
+a few words.",
     );
     let mut gen_cfg = json!({"responseModalities": ["AUDIO"]});
     if !s.gemini_voice.trim().is_empty() {
@@ -223,6 +266,9 @@ type Ws = tungstenite::WebSocket<MaybeTlsStream<std::net::TcpStream>>;
 fn connect(key: &str) -> Result<Ws, String> {
     let url = format!("{URL}?key={key}");
     let (ws, _) = tungstenite::connect(url.as_str()).map_err(|e| match e {
+        tungstenite::Error::Http(r) if r.status().as_u16() == 429 => {
+            "Gemini's free limit is used up for now (HTTP 429). It'll keep trying.".to_string()
+        }
         tungstenite::Error::Http(r) => format!("Gemini refused the connection (HTTP {}). Check the API key.", r.status()),
         e => format!("Couldn't reach Gemini: {e}"),
     })?;
@@ -245,8 +291,10 @@ fn run(
     ready: Arc<AtomicBool>,
     speaking: Arc<AtomicBool>,
     player: crate::voice::Player,
+    last_reply: Arc<std::sync::Mutex<Vec<f32>>>,
     events: Box<dyn Fn(LiveEvent) + Send>,
 ) {
+    let mut reply_audio: Vec<f32> = Vec::new();
     let mut handle: Option<String> = None;
     let mut handle_time = Instant::now();
     let mut failures = 0u32;
@@ -265,12 +313,16 @@ fn run(
             Ok(ws) => ws,
             Err(e) => {
                 failures += 1;
-                let fatal = e.contains("HTTP 4") || failures > 8;
-                events(LiveEvent::Error(e, fatal));
+                // a bad key won't fix itself; no internet (sleep, Wi-Fi drop) or a used-up
+                // free limit will, so keep trying, more slowly the longer it lasts
+                let fatal = e.contains("HTTP 4") && !e.contains("HTTP 429");
+                if fatal || failures == 1 || failures % 6 == 0 {
+                    events(LiveEvent::Error(e, fatal));
+                }
                 if fatal {
                     return;
                 }
-                sleep_unless(&stop, Duration::from_secs(failures.min(5) as u64 * 2));
+                sleep_unless(&stop, retry_delay(failures));
                 continue;
             }
         };
@@ -305,7 +357,7 @@ fn run(
                         if !ready.load(Ordering::SeqCst) {
                             continue; // audio from before the session was ready
                         }
-                        if j.contains("\"clientContent\"") {
+                        if asks_reply(&j) {
                             text_turn = true;
                         }
                         if ws.send(Message::text(j)).is_err() {
@@ -401,6 +453,9 @@ fn run(
                                     outp.push(x);
                                     prev = x;
                                 }
+                                if reply_audio.len() < 48000 * 30 {
+                                    reply_audio.extend_from_slice(&outp);
+                                }
                                 if real {
                                     if !speaking.swap(true, Ordering::SeqCst) {
                                         events(LiveEvent::Speaking(true));
@@ -425,6 +480,10 @@ fn run(
                     let real = text_turn || has_words(&user_text);
                     held.clear();
                     text_turn = false;
+                    let audio = std::mem::take(&mut reply_audio);
+                    if real && !interrupted && audio.len() > 48000 {
+                        *last_reply.lock().unwrap() = audio;
+                    }
                     if !real {
                         // a reply to noise: never played, never shown
                         user_text.clear();
@@ -467,11 +526,13 @@ From now on answer in {lang} whenever most of their words are {lang}. Don't ment
         let _ = ws.flush();
         if let Some((why, fatal)) = close_reason {
             failures += 1;
-            events(LiveEvent::Error(why, fatal || failures > 8));
-            if fatal || failures > 8 {
+            if fatal || failures == 1 || failures % 6 == 0 {
+                events(LiveEvent::Error(why, fatal));
+            }
+            if fatal {
                 return;
             }
-            sleep_unless(&stop, Duration::from_secs(failures.min(5) as u64));
+            sleep_unless(&stop, retry_delay(failures));
         }
         // otherwise: a planned reconnect (GoAway / 10-minute limit); resume right away
     }
@@ -506,6 +567,12 @@ pub fn main_lang(t: &str) -> Option<Lang> {
     }
 }
 
+/// A typed message or check-in that wants an answer. A note (turnComplete false) doesn't, so
+/// it mustn't make the next turn count as real: that would let noise through.
+fn asks_reply(j: &str) -> bool {
+    j.contains("\"clientContent\"") && j.contains("\"turnComplete\":true")
+}
+
 /// True if a transcript holds real words, not just noise tags like `<noise>` or punctuation.
 fn has_words(t: &str) -> bool {
     let mut depth = 0;
@@ -531,6 +598,11 @@ fn friendly_close(code: u16, reason: &str) -> String {
     format!("Gemini closed the connection ({code}{}{reason})", if reason.is_empty() { "" } else { ": " })
 }
 
+/// 2, 4, 6 ... seconds between tries, at most 30.
+fn retry_delay(failures: u32) -> Duration {
+    Duration::from_secs((failures as u64 * 2).min(30))
+}
+
 fn sleep_unless(stop: &AtomicBool, d: Duration) {
     let t = Instant::now();
     while t.elapsed() < d && !stop.load(Ordering::SeqCst) {
@@ -547,6 +619,24 @@ mod tests {
         assert!(!super::has_words("[music] ..."));
         assert!(super::has_words("<noise> hi"));
         assert!(super::has_words("היי"));
+    }
+    #[test]
+    fn notes_dont_ask_for_replies() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let live = |text: &str, done: bool| {
+            serde_json::json!({"clientContent": {"turns": [{"role": "user", "parts": [{"text": text}]}], "turnComplete": done}}).to_string()
+        };
+        tx.send(live("hi", true)).unwrap();
+        tx.send(live("[note] memory", false)).unwrap();
+        assert!(super::asks_reply(&rx.recv().unwrap()));
+        assert!(!super::asks_reply(&rx.recv().unwrap()));
+        assert!(!super::asks_reply(r#"{"realtimeInput":{"audio":{}}}"#));
+    }
+    #[test]
+    fn retries_slow_down() {
+        assert_eq!(super::retry_delay(1).as_secs(), 2);
+        assert_eq!(super::retry_delay(5).as_secs(), 10);
+        assert_eq!(super::retry_delay(100).as_secs(), 30);
     }
     #[test]
     fn mixed_sentences_count_as_hebrew() {

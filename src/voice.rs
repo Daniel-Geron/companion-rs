@@ -465,15 +465,44 @@ fn loudness_scale() {
 pub const TALKING: f32 = 0.35;
 
 /// Streams the default microphone as 16 kHz mono chunks (about every 60 ms) until `stop`.
-/// `level` gets the loudness for the UI.
+/// `level` gets the loudness for the UI. If the mic is unplugged, stops sending, or Windows
+/// switches to another default mic (headset plugged in), it reopens the current default.
 pub fn mic_stream(stop: &AtomicBool, level: &AtomicU32, on_chunk: &mut dyn FnMut(&[f32])) -> Result<(), String> {
+    let mut first = true;
+    while !stop.load(Ordering::Relaxed) {
+        match mic_stream_once(stop, level, on_chunk) {
+            Ok(()) => {}
+            // no mic right now: say so once, then keep looking for one
+            Err(e) if first => {
+                eprintln!("mic: {e}");
+            }
+            Err(_) => {}
+        }
+        first = false;
+        level.store(0, Ordering::Relaxed);
+        let t = Instant::now();
+        while t.elapsed() < Duration::from_secs(1) && !stop.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+    Ok(())
+}
+
+/// One run of `mic_stream` on one device; returns when it should be reopened.
+fn mic_stream_once(stop: &AtomicBool, level: &AtomicU32, on_chunk: &mut dyn FnMut(&[f32])) -> Result<(), String> {
     let host = cpal::default_host();
     let dev = host.default_input_device().ok_or("No microphone found.")?;
+    let dev_name = dev.name().unwrap_or_default();
     let cfg = dev.default_input_config().map_err(|e| format!("Microphone: {e}"))?;
     let rate = cfg.sample_rate().0 as f64;
     let chans = cfg.channels() as usize;
     let buf: Arc<Mutex<Vec<f32>>> = Arc::new(Mutex::new(Vec::new()));
-    let err_cb = |e| eprintln!("mic: {e}");
+    let broken = Arc::new(AtomicBool::new(false));
+    let br = broken.clone();
+    let err_cb = move |e| {
+        eprintln!("mic: {e}");
+        br.store(true, Ordering::Relaxed);
+    };
     let stream_cfg: cpal::StreamConfig = cfg.clone().into();
     let b = buf.clone();
     let mono = move |data: &[f32]| {
@@ -501,13 +530,27 @@ pub fn mic_stream(stop: &AtomicBool, level: &AtomicU32, on_chunk: &mut dyn FnMut
     let step = rate / 16000.0;
     let mut pos = 0.0f64;
     let mut tail: Vec<f32> = vec![];
+    let mut last_data = Instant::now();
+    let mut last_check = Instant::now();
     while !stop.load(Ordering::Relaxed) {
         std::thread::sleep(Duration::from_millis(60));
-        let mut data = std::mem::take(&mut tail);
-        data.extend(std::mem::take(&mut *buf.lock().unwrap()));
-        if data.is_empty() {
+        if broken.load(Ordering::Relaxed) || last_data.elapsed() > Duration::from_secs(3) {
+            return Ok(()); // unplugged or stuck: reopen
+        }
+        if last_check.elapsed() > Duration::from_secs(3) {
+            last_check = Instant::now();
+            let now = cpal::default_host().default_input_device().and_then(|d| d.name().ok()).unwrap_or_default();
+            if now != dev_name {
+                return Ok(()); // another mic became the default
+            }
+        }
+        let fresh = std::mem::take(&mut *buf.lock().unwrap());
+        if fresh.is_empty() {
             continue;
         }
+        last_data = Instant::now();
+        let mut data = std::mem::take(&mut tail);
+        data.extend(fresh);
         let mut out = Vec::with_capacity((data.len() as f64 / step) as usize + 1);
         while pos + step < data.len() as f64 {
             let j = pos as usize;
@@ -613,6 +656,7 @@ impl Speaker {
         *g = (s.clone(), crate::azure::load_key());
         drop(g);
         self.player.set_volume(s.volume);
+        self.player.set_pitch(s.voice_pitch);
         if restart {
             let _ = self.tx.send(SpeakCmd::Restart);
         }
@@ -824,6 +868,8 @@ pub fn device_names() -> String {
 pub struct Player {
     q: Arc<Mutex<VecDeque<f32>>>,
     vol: Arc<AtomicU32>,
+    /// moves the voice's pitch (keeps its speed); also holds back ~70 ms while active
+    shift: Arc<Mutex<crate::pitch::Shifter>>,
     wake: Sender<()>,
 }
 
@@ -831,23 +877,36 @@ impl Player {
     pub fn new() -> Player {
         let q = Arc::new(Mutex::new(VecDeque::new()));
         let vol = Arc::new(AtomicU32::new(0.8f32.to_bits()));
+        let shift = Arc::new(Mutex::new(crate::pitch::Shifter::new()));
         let (wake, rx) = channel();
-        let (q2, v2) = (q.clone(), vol.clone());
-        std::thread::spawn(move || play_thread(rx, q2, v2));
-        Player { q, vol, wake }
+        let (q2, v2, sh2) = (q.clone(), vol.clone(), shift.clone());
+        std::thread::spawn(move || play_thread(rx, q2, v2, sh2));
+        Player { q, vol, shift, wake }
     }
     pub fn push(&self, s: Vec<f32>) {
+        let mut sh = self.shift.lock().unwrap();
+        let s = if sh.active() || sh.holding() { sh.process(&s) } else { s };
+        drop(sh);
         self.q.lock().unwrap().extend(s);
         let _ = self.wake.send(());
     }
     pub fn clear(&self) {
+        self.shift.lock().unwrap().reset();
         self.q.lock().unwrap().clear();
     }
     pub fn busy(&self) -> bool {
-        !self.q.lock().unwrap().is_empty()
+        !self.q.lock().unwrap().is_empty() || self.shift.lock().unwrap().holding()
     }
     pub fn set_volume(&self, v: f32) {
         self.vol.store(v.to_bits(), Ordering::Relaxed);
+    }
+    /// Semitones up or down; 0 leaves the voice as it is.
+    pub fn set_pitch(&self, semitones: f32) {
+        self.shift.lock().unwrap().set_semitones(semitones);
+    }
+    /// Speaking speed (1 = as it comes in), for voices without a speed setting of their own.
+    pub fn set_tempo(&self, t: f32) {
+        self.shift.lock().unwrap().set_tempo(t);
     }
 }
 
@@ -859,10 +918,11 @@ pub fn out_level() -> f32 {
 }
 
 /// Opens the speakers only while there's something to say (so the audio device can sleep).
-fn play_thread(rx: Receiver<()>, q: Arc<Mutex<VecDeque<f32>>>, vol: Arc<AtomicU32>) {
+fn play_thread(rx: Receiver<()>, q: Arc<Mutex<VecDeque<f32>>>, vol: Arc<AtomicU32>, shift: Arc<Mutex<crate::pitch::Shifter>>) {
     while rx.recv().is_ok() {
         let Some(dev) = cpal::default_host().default_output_device() else {
             q.lock().unwrap().clear();
+            shift.lock().unwrap().reset();
             continue;
         };
         let Ok(cfg) = dev.default_output_config() else { continue };
@@ -926,7 +986,18 @@ fn play_thread(rx: Receiver<()>, q: Arc<Mutex<VecDeque<f32>>>, vol: Arc<AtomicU3
         while idle < 15 {
             std::thread::sleep(Duration::from_millis(100));
             while rx.try_recv().is_ok() {}
-            if q.lock().unwrap().is_empty() { idle += 1 } else { idle = 0 }
+            if q.lock().unwrap().is_empty() {
+                // nothing new came in: play the end the pitch shifter was still holding back
+                let rest = shift.lock().unwrap().flush();
+                if rest.is_empty() {
+                    idle += 1;
+                } else {
+                    q.lock().unwrap().extend(rest);
+                    idle = 0;
+                }
+            } else {
+                idle = 0
+            }
         }
         drop(stream);
         OUT_LEVEL.store(0, Ordering::Relaxed);

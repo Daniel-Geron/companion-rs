@@ -8,10 +8,12 @@ A small native Windows app in Rust. No Electron and no browser engine.
 
 - 🎙️ **Just talk.** With Gemini Live it's a real voice call: it hears you, answers in about a second, and you can talk over it
 - 🟣 **Call mode.** No text on screen, just a face that glows while it talks
+- 💬 **It talks first sometimes**, like a friend in the room: a follow-up thought, a reaction when you open a game, a nudge to take a break
 - 🖼️ **Make it yours.** Give it a name, a personality and a profile picture, which you can crop in the app
 - 👀 **It can look at your screen**, only when you ask or turn sharing on
-- 🧠 **It remembers you** between days, in a plain text file you can edit
-- 🔁 **Built to stay on the line** when you go quiet, reconnecting by itself when needed
+- 🧠 **It remembers you** between days, and goes over your chats now and then to remember more, in a plain text file you can edit
+- 🎚️ **Tune its voice**: pick from 26 Gemini voices, and change the pitch and speed
+- 🔁 **Built to stay on the line** when you go quiet, reconnecting by itself after a Wi-Fi drop or sleep, and following you to a new mic or headset
 - 🇮🇱 **English and Hebrew**, with proper right-to-left text
 - ⌨️ **Hotkeys that work inside games**: `Ctrl+Alt+Space` to talk or mute, `Ctrl+Alt+C` to show or hide
 
@@ -57,7 +59,8 @@ Wearing headphones? Leave that setting on, so you can interrupt it. On speakers,
 - Your chat, memory and settings stay in `%APPDATA%\companion-rs` on your PC. There's no server, account or telemetry of ours.
 - What you say goes to the AI you picked. In Gemini mode the microphone streams to Google **the whole time you're connected and not muted**. In Claude mode, speech becomes text on your PC and only the text is sent.
 - Screenshots are sent only when you ask it to look or turn on sharing.
-- In Claude mode it's told which app is in front, unless you turn that off in Settings. The optional check-ins (off by default) mention it too, in both modes.
+- It's told the name of the app or window in front (not what's in it), unless you turn that off in Settings.
+- To remember you better, it sends the recent chat to the AI now and then to update its memory list: to Gemini if you've added a Gemini key, otherwise to Claude.
 - Google may use free-tier API content to improve its products. See the [Gemini API terms](https://ai.google.dev/gemini-api/terms).
 - API keys are kept in Windows Credential Manager, or in a file encrypted for your Windows account if that isn't available.
 

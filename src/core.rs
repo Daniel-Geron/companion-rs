@@ -41,6 +41,8 @@ pub enum CoreMsg {
     ToggleShare,
     /// Gemini mode: (re)connect now, e.g. after a new key was saved.
     Reconnect,
+    /// The memory keeper finished: Ok(new memory) or why it couldn't.
+    MemoryUpdated(Result<String, String>),
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -123,6 +125,11 @@ pub struct Core {
     live_stopped: bool,
     /// A screenshot was already sent for the turn they're speaking.
     live_looked: bool,
+    /// When they last asked it to look, so follow-ups ("and here?") get a fresh screenshot.
+    last_look: Option<Instant>,
+    /// The memory keeper is running / last tried.
+    memory_busy: bool,
+    memory_tried: Option<Instant>,
 }
 
 pub fn start(ctx: egui::Context, demo: bool) -> (Arc<Mutex<Shared>>, Sender<CoreMsg>) {
@@ -173,6 +180,9 @@ pub fn start(ctx: egui::Context, demo: bool) -> (Arc<Mutex<Shared>>, Sender<Core
         live_speaking: false,
         live_stopped: false,
         live_looked: false,
+        last_look: None,
+        memory_busy: false,
+        memory_tried: None,
     };
     std::thread::spawn(move || {
         core.start_live();
@@ -234,6 +244,20 @@ impl Core {
                     }
                     self.sh().sharing = on;
                     self.repaint();
+                }
+            }
+            CoreMsg::MemoryUpdated(r) => {
+                self.memory_busy = false;
+                match r {
+                    Ok(mem) => {
+                        // a call in progress learns it now; new sessions read it from the prompt
+                        if let Some(l) = &self.live {
+                            l.send_note(&format!(
+                                "[note from the app, not from them: your memory of them was just updated. Use it naturally, don't mention this note.]\n{mem}"
+                            ));
+                        }
+                    }
+                    Err(e) => eprintln!("memory: {e}"),
                 }
             }
             CoreMsg::Talk => self.talk(),
@@ -705,7 +729,9 @@ impl Core {
             LiveEvent::Connecting => self.live_connected = false,
             LiveEvent::Connected => self.live_connected = true,
             LiveEvent::UserPartial(t) => {
-                if !self.live_looked && context::wants_look(&t) {
+                let follow_up = self.last_look.is_some_and(|w| w.elapsed() < Duration::from_secs(120)) && context::points_at(&t);
+                if !self.live_looked && (context::wants_look(&t) || follow_up) {
+                    self.last_look = Some(Instant::now());
                     if let Some(l) = &self.live {
                         if !l.sharing.load(Ordering::SeqCst) {
                             l.look();
@@ -816,6 +842,33 @@ impl Core {
             self.repaint();
         }
         self.maybe_check_in(status);
+        self.maybe_update_memory(status);
+    }
+
+    /// After a few quiet minutes, reads the new conversation into memory (needs a Gemini key,
+    /// whichever engine is in use). At most once every 10 minutes.
+    fn maybe_update_memory(&mut self, status: Status) {
+        if self.demo || self.memory_busy || self.last_talk.elapsed() < Duration::from_secs(180) {
+            return;
+        }
+        if matches!(status, Status::Speaking | Status::Thinking | Status::Transcribing) || !self.sh().user_partial.is_empty() {
+            return;
+        }
+        if self.memory_tried.is_some_and(|t| t.elapsed() < Duration::from_secs(600)) {
+            return;
+        }
+        let msgs = self.sh().msgs.clone();
+        if !crate::memory::due(&msgs) {
+            return;
+        }
+        let Some(key) = crate::gemini::load_key() else { return };
+        self.memory_busy = true;
+        self.memory_tried = Some(Instant::now());
+        let (s, tx) = (self.s.clone(), self.tx.clone());
+        std::thread::spawn(move || {
+            let r = crate::memory::update(&s, &key, &msgs, false).map(|m| m.unwrap_or_default());
+            let _ = tx.send(CoreMsg::MemoryUpdated(r));
+        });
     }
 
     fn maybe_check_in(&mut self, status: Status) {

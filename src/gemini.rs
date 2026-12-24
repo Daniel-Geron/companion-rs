@@ -137,6 +137,13 @@ impl Live {
         ));
     }
 
+    /// Adds a note to its context without asking for a reply (e.g. updated memory).
+    pub fn send_note(&self, text: &str) {
+        let _ = self.out.send(Out::Json(
+            json!({"clientContent": {"turns": [{"role": "user", "parts": [{"text": text}]}], "turnComplete": false}}).to_string(),
+        ));
+    }
+
     /// One screenshot right now ("look at this").
     pub fn look(&self) {
         send_frame(&self.out);
@@ -175,9 +182,16 @@ fn setup_message(s: &Settings, history: &[Msg]) -> Value {
     prompt.push_str(
         "\n\nThis is a live voice conversation: you hear them and they hear you. Speak naturally, like a friend on a call. \
 Keep most replies to a sentence or two. Game sounds, music or other people may be in the background: if what you \
-hear isn't meant for you, stay quiet. To remember something lasting about them, call the remember tool (don't say \
-it out loud), instead of using <remember> tags. When screen frames arrive, that's their screen: react to it \
-naturally when it's relevant.",
+hear isn't meant for you, stay quiet. Whenever you learn something lasting about them (what they're into, what \
+they're working on or studying, people in their life, how they're feeling about something, plans), call the \
+remember tool right away (don't say it out loud), instead of using <remember> tags. When screen frames arrive, \
+that's their screen: react to it naturally when it's relevant.
+
+How you sound: talk like a real person, not a narrator. Your pace changes with what you're saying: quicker and \
+brighter when you're excited or joking, slower when you're explaining something or being supportive, a short pause \
+before a punchline or after a big moment. Let sentences breathe, with natural little pauses between thoughts, and \
+an occasional casual filler or trailing off (\"hmm\", \"I mean\", \"wait\", or in Hebrew \"אממ\", \"כאילו\", \"רגע\") \
+when it fits, without overdoing it. Don't read everything at one even speed and tone.",
     );
     let mut gen_cfg = json!({"responseModalities": ["AUDIO"]});
     if !s.gemini_voice.trim().is_empty() {
@@ -418,6 +432,21 @@ fn run(
                         events(LiveEvent::ModelPartial(String::new()));
                         events(LiveEvent::UserPartial(String::new()));
                     } else if !user_text.trim().is_empty() || !model_text.trim().is_empty() {
+                        // It answered a Hebrew sentence in English (or the other way round):
+                        // a quiet note for its context, so it switches back next time instead of
+                        // drifting. turnComplete false: it doesn't reply to the note itself.
+                        if let (Some(said), Some(answered)) = (main_lang(&user_text), main_lang(&model_text)) {
+                            if said != answered {
+                                let lang = if said == Lang::Hebrew { "Hebrew" } else { "English" };
+                                let note = format!(
+                                    "[note from the app, not from them: they just spoke {lang}, but you answered in the other language. \
+From now on answer in {lang} whenever most of their words are {lang}. Don't mention this note.]"
+                                );
+                                let _ = ws.send(Message::text(
+                                    json!({"clientContent": {"turns": [{"role": "user", "parts": [{"text": note}]}], "turnComplete": false}}).to_string(),
+                                ));
+                            }
+                        }
                         events(LiveEvent::TurnDone(
                             std::mem::take(&mut user_text).trim().to_string(),
                             std::mem::take(&mut model_text).trim().to_string(),
@@ -445,6 +474,35 @@ fn run(
             sleep_unless(&stop, Duration::from_secs(failures.min(5) as u64));
         }
         // otherwise: a planned reconnect (GoAway / 10-minute limit); resume right away
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Lang {
+    Hebrew,
+    English,
+}
+
+/// The language most of the words are in (Hebrew letters vs Latin letters, counted per word),
+/// or None if there are hardly any words. A few English terms or an English phrase at the end
+/// of a Hebrew sentence still count as Hebrew.
+pub fn main_lang(t: &str) -> Option<Lang> {
+    let (mut he, mut en) = (0usize, 0usize);
+    for w in t.split(|c: char| !c.is_alphanumeric() && c != '\'' && c != '"') {
+        if w.chars().any(|c| ('\u{0590}'..='\u{05FF}').contains(&c)) {
+            he += 1;
+        } else if w.chars().any(|c| c.is_ascii_alphabetic()) {
+            en += 1;
+        }
+    }
+    if he + en < 2 {
+        return None;
+    }
+    if he * 10 >= (he + en) * 4 {
+        // 40% Hebrew words is a Hebrew sentence with English terms in it
+        Some(Lang::Hebrew)
+    } else {
+        Some(Lang::English)
     }
 }
 
@@ -489,6 +547,17 @@ mod tests {
         assert!(!super::has_words("[music] ..."));
         assert!(super::has_words("<noise> hi"));
         assert!(super::has_words("היי"));
+    }
+    #[test]
+    fn mixed_sentences_count_as_hebrew() {
+        use super::{Lang, main_lang};
+        // mostly-Hebrew sentences that end in English used to get English replies
+        assert_eq!(main_lang("מה זה אומר הקיצור הזה במשחק? What is this?"), Some(Lang::Hebrew));
+        assert_eq!(main_lang("אז מה ההבדל בין main quest ל-side quest?"), Some(Lang::Hebrew));
+        assert_eq!(main_lang("אני עדיין לא כל כך הבנתי באמת מה ההבדל, סורי."), Some(Lang::Hebrew));
+        assert_eq!(main_lang("But are you able to read this text?"), Some(Lang::English));
+        assert_eq!(main_lang("No worries, think of it like this, ok? בסדר"), Some(Lang::English));
+        assert_eq!(main_lang("Ugh."), None);
     }
     #[test]
     fn setup_shape() {

@@ -12,6 +12,7 @@ mod core;
 mod demo;
 mod gemini;
 mod hotkeys;
+mod memory;
 mod icon;
 mod raster;
 mod secret;
@@ -61,6 +62,20 @@ fn main() {
         }
         match gemini::save_key(k) {
             Ok(()) => println!("saved ({} characters)", k.len()),
+            Err(e) => println!("ERROR {e}"),
+        }
+        return;
+    }
+    if args.iter().any(|a| a == "--memorytest") {
+        // a dry run of the memory keeper on the real history: prints, saves nothing
+        let key = gemini::load_key().unwrap_or_default();
+        if flag("ping") {
+            memory::ping(&key);
+            return;
+        }
+        match memory::update(&config::Settings::load(), &key, &config::load_history(), true) {
+            Ok(None) => println!("nothing new to read"),
+            Ok(Some(_)) => {}
             Err(e) => println!("ERROR {e}"),
         }
         return;

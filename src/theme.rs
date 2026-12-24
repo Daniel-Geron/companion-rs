@@ -47,39 +47,65 @@ const fn hex(v: u32) -> Color32 {
 }
 
 pub fn pal(dark: bool) -> Pal {
+    // rose, to match the icon (ffa69e -> e02f6b); listening is green so it never blends in
     if dark {
         Pal {
             dark,
-            bg: hex(0x1b1c1f),
-            side: hex(0x141518),
-            line: hex(0x34363b),
-            text: hex(0xe8e6e3),
-            dim: hex(0x9a9ca3),
-            accent: hex(0xb69cff),
-            on_accent: hex(0x22124d),
-            accent_soft: hex(0x3b2f63),
-            hover: hex(0x2a2c31),
-            bubble: hex(0x26282d),
+            bg: hex(0x1d1a1c),
+            side: hex(0x161315),
+            line: hex(0x3a3237),
+            text: hex(0xece6e8),
+            dim: hex(0xa39aa0),
+            accent: hex(0xff8098),
+            on_accent: hex(0x40101f),
+            accent_soft: hex(0x4d2533),
+            hover: hex(0x2d272b),
+            bubble: hex(0x2a2428),
             danger: hex(0xf28b82),
-            listen: hex(0xff7a8a),
+            listen: hex(0x4cd982),
         }
     } else {
         Pal {
             dark,
             bg: hex(0xffffff),
-            side: hex(0xf6f5fa),
-            line: hex(0xe2e0ea),
-            text: hex(0x1d1b22),
-            dim: hex(0x65626e),
-            accent: hex(0x6a4ce0),
+            side: hex(0xfcf6f7),
+            line: hex(0xefdfe3),
+            text: hex(0x231b1f),
+            dim: hex(0x6e636a),
+            accent: hex(0xd8336a),
             on_accent: hex(0xffffff),
-            accent_soft: hex(0xe7e0ff),
-            hover: hex(0xefedf5),
-            bubble: hex(0xf1eff7),
+            accent_soft: hex(0xfde1ea),
+            hover: hex(0xf8edf0),
+            bubble: hex(0xf9eff2),
             danger: hex(0xb3261e),
-            listen: hex(0xe0445a),
+            listen: hex(0x1f9d55),
         }
     }
+}
+
+/// The icon's gradient, top and bottom.
+pub const ICON_TOP: Color32 = hex(0xffa69e);
+pub const ICON_BOTTOM: Color32 = hex(0xe02f6b);
+
+/// A circle filled with a top-to-bottom gradient (the default face, like the icon).
+pub fn gradient_circle(p: &egui::Painter, center: egui::Pos2, r: f32, top: Color32, bottom: Color32) {
+    let lerp = |y: f32| {
+        let t = ((y - (center.y - r)) / (2.0 * r)).clamp(0.0, 1.0);
+        let m = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * t).round() as u8;
+        Color32::from_rgb(m(top.r(), bottom.r()), m(top.g(), bottom.g()), m(top.b(), bottom.b()))
+    };
+    let mut mesh = egui::Mesh::default();
+    mesh.colored_vertex(center, lerp(center.y));
+    let n = ((r * 0.8) as usize).clamp(24, 128);
+    for i in 0..=n {
+        let a = i as f32 / n as f32 * std::f32::consts::TAU;
+        let pt = center + egui::vec2(a.cos(), a.sin()) * r;
+        mesh.colored_vertex(pt, lerp(pt.y));
+        if i > 0 {
+            mesh.add_triangle(0, i as u32, i as u32 + 1);
+        }
+    }
+    p.add(mesh);
 }
 
 pub fn bold(size: f32) -> FontId {

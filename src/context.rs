@@ -193,9 +193,22 @@ pub fn wants_look(text: &str) -> bool {
         "look at", "take a look", "see this", "see that", "my screen", "on screen", "on the screen", "what do you see",
         "what do you think of this", "check this out", "check out this", "can you see", "look here", "what's this",
         "what is this", "see what i", "this error", "this boss", "have a look",
+        // Hebrew
+        "תסתכל", "תסתכלי", "תראה את", "תראי את", "המסך שלי", "במסך", "על המסך", "מה אתה רואה", "אתה רואה את",
+        "את רואה את", "מה כתוב", "תקרא לי", "תקראי לי", "שסימנתי", "מה זה פה", "מה זה כאן",
     ]
     .iter()
     .any(|k| t.contains(k))
+}
+
+/// A follow-up that points at something on screen ("and this?", "ופה?"), which right after
+/// a look request means: look again.
+pub fn points_at(text: &str) -> bool {
+    let t = text.to_lowercase();
+    let words: Vec<&str> = t.split(|c: char| !c.is_alphanumeric() && c != '\'').filter(|w| !w.is_empty()).collect();
+    words.iter().any(|w| {
+        matches!(*w, "this" | "that" | "here" | "these" | "פה" | "כאן" | "ופה" | "וכאן" | "זה" | "וזה" | "הזה" | "הזאת" | "מכאן" | "מפה")
+    })
 }
 
 #[cfg(test)]
@@ -204,5 +217,10 @@ mod tests {
     fn look() {
         assert!(super::wants_look("hey, look at this boss"));
         assert!(!super::wants_look("I'm looking forward to it"));
+        assert!(super::wants_look("אתה רואה את המסך שלי?"));
+        assert!(super::wants_look("מה כתוב כאן במה שסימנתי כרגע?"));
+        assert!(super::points_at("אוקיי, ופה?"));
+        assert!(super::points_at("and this one?"));
+        assert!(!super::points_at("I'm tired"));
     }
 }

@@ -399,7 +399,7 @@ pub fn record(rec: &Rec, silence_secs: f32) -> Result<Vec<f32>, String> {
         while pos + frame <= g.len() {
             let rms = (g[pos..pos + frame].iter().map(|s| s * s).sum::<f32>() / frame as f32).sqrt();
             pos += frame;
-            rec.level.store((rms * 8.0).min(1.0).to_bits(), Ordering::Relaxed);
+            store_level(&rec.level, rms);
             if t0.elapsed() < Duration::from_millis(250) {
                 floor = floor.max(rms * 0.9).min(0.05);
                 continue;
@@ -436,6 +436,33 @@ pub fn record(rec: &Rec, silence_secs: f32) -> Result<Vec<f32>, String> {
     let raw = std::mem::take(&mut *buf.lock().unwrap());
     Ok(resample(&raw, rate, 16000.0))
 }
+
+/// Mic loudness for the UI, 0..1. On a decibel scale, so normal speech fills most of the range
+/// (a linear scale left it at a few percent unless you shouted). It rises fast and falls a
+/// little slower, so it follows syllables without flickering.
+pub fn mic_loudness(rms: f32, old: f32) -> f32 {
+    let db = 20.0 * rms.max(1e-6).log10();
+    // about -52 dB is room noise, -20 dB is talking up close
+    let new = ((db + 52.0) / 32.0).clamp(0.0, 1.0);
+    if new > old { old + (new - old) * 0.7 } else { old * 0.75 + new * 0.25 }
+}
+
+fn store_level(level: &AtomicU32, rms: f32) {
+    let old = f32::from_bits(level.load(Ordering::Relaxed));
+    level.store(mic_loudness(rms, old).to_bits(), Ordering::Relaxed);
+}
+
+#[cfg(test)]
+#[test]
+fn loudness_scale() {
+    let settle = |rms: f32| (0..20).fold(0.0, |l, _| mic_loudness(rms, l));
+    assert!(settle(0.002) < 0.15, "room noise stays dark");
+    assert!(settle(0.03) > TALKING, "normal speech shows as talking");
+    assert!(settle(0.1) > 0.9, "loud speech fills it");
+}
+
+/// Above this the UI shows that they're talking.
+pub const TALKING: f32 = 0.35;
 
 /// Streams the default microphone as 16 kHz mono chunks (about every 60 ms) until `stop`.
 /// `level` gets the loudness for the UI.
@@ -493,7 +520,7 @@ pub fn mic_stream(stop: &AtomicBool, level: &AtomicU32, on_chunk: &mut dyn FnMut
         pos -= used as f64;
         if !out.is_empty() {
             let rms = (out.iter().map(|s| s * s).sum::<f32>() / out.len() as f32).sqrt();
-            level.store((rms * 8.0).min(1.0).to_bits(), Ordering::Relaxed);
+            store_level(level, rms);
             on_chunk(&out);
         }
     }

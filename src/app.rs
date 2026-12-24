@@ -192,6 +192,19 @@ impl crate::backend::App for App {
 
 // ------------------------------------------------------------------ top bar
 
+/// The halo around a mic button while it listens: grows with their voice, and gets a bright
+/// ring while they're actually talking, so it's obvious at a glance that it hears them.
+fn mic_halo(p: &egui::Painter, center: egui::Pos2, r: f32, level: f32, color: Color32) {
+    let reach = r * 0.9 * level;
+    for (i, a) in [(3.0, 0.10), (2.0, 0.16), (1.0, 0.26)] {
+        p.circle_filled(center, r + 2.0 + reach * i / 3.0, color.gamma_multiply(a * (0.4 + 0.6 * level)));
+    }
+    if level > crate::voice::TALKING {
+        let k = ((level - crate::voice::TALKING) / (1.0 - crate::voice::TALKING)).min(1.0);
+        p.circle_stroke(center, r + 2.0 + reach * 0.55, Stroke::new(2.0 + 2.0 * k, color.gamma_multiply(0.55 + 0.45 * k)));
+    }
+}
+
 impl App {
     fn top_bar(&mut self, ui: &mut egui::Ui) {
         let pal = self.pal;
@@ -205,7 +218,7 @@ impl App {
             let p = ui.painter();
             let pulse = match status {
                 Status::Speaking => 2.0 + (t * 7.0).sin().abs() * 3.0,
-                Status::Listening => 2.0 + f32::from_bits(self.shared.lock().unwrap().level.load(Ordering::Relaxed)) * 6.0,
+                Status::Listening => 2.0 + f32::from_bits(self.shared.lock().unwrap().level.load(Ordering::Relaxed)) * 11.0,
                 _ => 0.0,
             };
             if pulse > 0.0 {
@@ -553,7 +566,7 @@ impl App {
                     _ => (if resp.hovered() { pal.accent } else { pal.accent.gamma_multiply(0.85) }, icon::MIC, "Talk"),
                 };
                 if status == Status::Listening {
-                    p.circle_filled(r.center(), 18.0 + level * 8.0, pal.listen.gamma_multiply(0.3));
+                    mic_halo(p, r.center(), 18.0, level, pal.listen);
                 }
                 p.circle_filled(r.center(), 18.0, fill);
                 p.text(r.center(), egui::Align2::CENTER_CENTER, glyph, font(16.0), Color32::WHITE);
@@ -954,10 +967,9 @@ impl App {
         if let Some((_, tex)) = &self.avatar_tex {
             crate::avatar::paint_circle(p, center, r, tex);
         } else {
-            let pal = self.pal;
-            p.circle_filled(center, r, pal.accent);
+            crate::theme::gradient_circle(p, center, r, crate::theme::ICON_TOP, crate::theme::ICON_BOTTOM);
             let initial = self.s.name.trim().chars().next().unwrap_or('B').to_uppercase().to_string();
-            p.text(center, egui::Align2::CENTER_CENTER, initial, bold(r), pal.on_accent);
+            p.text(center, egui::Align2::CENTER_CENTER, initial, bold(r), Color32::WHITE);
         }
     }
 
@@ -981,7 +993,7 @@ impl App {
         }
         let (glow, color) = match status {
             Status::Speaking => (0.35 + 0.65 * out.max((t * 6.0).sin().abs() * 0.15), pal.accent),
-            Status::Listening => ((mic * 1.6).min(1.0) * 0.7, pal.listen),
+            Status::Listening => (mic, pal.listen),
             Status::Thinking | Status::Transcribing | Status::Connecting => (0.12 + 0.12 * (t * 2.4).sin().abs(), pal.accent),
             _ => (0.0, pal.accent),
         };
@@ -997,6 +1009,10 @@ impl App {
             if status == Status::Speaking {
                 p.circle_stroke(center, r + 3.0, Stroke::new(3.0, color.gamma_multiply(0.5 + 0.5 * glow)));
             }
+            if status == Status::Listening && mic > crate::voice::TALKING {
+                // they're talking: a bright ring around the face that pulses with their voice
+                p.circle_stroke(center, r + 4.0 + spread * 0.25, Stroke::new(3.0 + 3.0 * mic, color.gamma_multiply(0.6 + 0.4 * mic)));
+            }
         }
         self.face(&p, center, r);
 
@@ -1007,6 +1023,7 @@ impl App {
         y += 28.0;
         let line = match status {
             Status::Speaking => "Talking",
+            Status::Listening if mic > crate::voice::TALKING => "Hearing you",
             Status::Listening if self.s.gemini() => "Listening",
             Status::Listening => "Listening\u{2026}",
             Status::Muted => "Mic muted",
@@ -1279,21 +1296,80 @@ impl App {
         };
         let mic = ui.interact(mic_rect, ui.make_persistent_id("call-mic"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tip);
         let p = ui.painter();
+        let talking = status == Status::Listening && level > crate::voice::TALKING;
         if status == Status::Listening {
-            p.circle_filled(mic_c, size / 2.0 + level * 10.0, pal.listen.gamma_multiply(0.3));
+            mic_halo(p, mic_c, size / 2.0, level, pal.listen);
         }
         let fill = match status {
             Status::Muted => pal.danger,
             Status::Connecting | Status::Idle => pal.dim,
+            // lights up while they talk, like a call app's speaking indicator
+            _ if talking => pal.listen,
             _ if mic.hovered() => pal.line,
             _ => pal.bubble,
         };
         p.circle_filled(mic_c, size / 2.0, fill);
-        let glyph_color = if muted || matches!(status, Status::Connecting | Status::Idle) { Color32::WHITE } else { pal.text };
+        let glyph_color = if talking || muted || matches!(status, Status::Connecting | Status::Idle) { Color32::WHITE } else { pal.text };
         p.text(mic_c, egui::Align2::CENTER_CENTER, if muted { icon::MIC_OFF } else { icon::MIC }, font(20.0), glyph_color);
         if mic.clicked() {
             let _ = self.tx.send(CoreMsg::Talk);
         }
         ui.add_space(6.0);
+    }
+}
+
+/// Offscreen screenshots of the demo UI, for checking the look without opening a window:
+/// `cargo test --release ui_shots -- --ignored` writes `%TEMP%\companion-ui-*.png`.
+#[cfg(test)]
+mod shots {
+    use crate::backend::App as _;
+    use crate::raster::{self, Target, Textures};
+
+    fn shot(name: &str, theme: egui::Theme, status: &str, talk_view: bool) {
+        unsafe {
+            std::env::set_var("COMPANION_DATA", std::env::temp_dir().join("companion-rs-shots"));
+            std::env::set_var("COMPANION_DEMO_STATUS", status);
+        }
+        let ctx = egui::Context::default();
+        let mut app = super::App::new(&ctx, true);
+        ctx.set_theme(theme);
+        app.s.talk_view = talk_view;
+        let (w, h) = (900usize, 640usize);
+        let mut tex = Textures::default();
+        let mut px = vec![0u32; w * h];
+        for _ in 0..6 {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w as f32, h as f32))),
+                ..Default::default()
+            };
+            let full = ctx.run_ui(raw, |ui| {
+                app.logic(ui.ctx());
+                app.ui(ui);
+            });
+            for (id, ds) in &full.textures_delta.set {
+                for d in ds {
+                    tex.set(*id, d);
+                }
+            }
+            let prims = ctx.tessellate(full.shapes, full.pixels_per_point);
+            let mut t = Target { buf: &mut px, w, h };
+            raster::clear(&mut t, 0);
+            raster::paint(&mut t, &tex, &prims, full.pixels_per_point);
+            std::thread::sleep(std::time::Duration::from_millis(60));
+        }
+        let mut img = image::RgbImage::new(w as u32, h as u32);
+        for (i, p) in px.iter().enumerate() {
+            img.put_pixel((i % w) as u32, (i / w) as u32, image::Rgb([(p >> 16) as u8, (p >> 8) as u8, *p as u8]));
+        }
+        img.save(std::env::temp_dir().join(format!("companion-ui-{name}.png"))).unwrap();
+    }
+
+    #[test]
+    #[ignore]
+    fn ui_shots() {
+        shot("dark-chat", egui::Theme::Dark, "listening", false);
+        shot("dark-talk", egui::Theme::Dark, "listening", true);
+        shot("light-chat", egui::Theme::Light, "speaking", false);
+        shot("light-talk", egui::Theme::Light, "speaking", true);
     }
 }

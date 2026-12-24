@@ -80,8 +80,7 @@ to reach out to someone they trust or a crisis line.
 
 What you get:
 - A message may start with [Now: ...]: the app or window they have in front right now.
-- They speak English and sometimes Hebrew. Answer in the language they used (in Hebrew, write natural everyday \
-Hebrew). Your replies may be read aloud, so write numbers and short forms the way you'd say them.
+{lang}Your replies may be read aloud, so write numbers and short forms the way you'd say them.
 - [voice] means they said it out loud; it was transcribed, so there may be small mistakes. Answer naturally.
 - Sometimes a screenshot of their screen is attached, when they asked you to look.
 - [check-in] messages come from the app, not from them: it has been quiet for a while. If it fits, say one short, \
@@ -101,6 +100,7 @@ The time now: {now}.",
             a => format!("\nWhat {user} wants you to know about them: {a}\n"),
         },
         pers = s.personality_text(),
+        lang = language_rule(s),
         now = chrono::Local::now().format("%A %H:%M"),
     );
     if !memory.trim().is_empty() {
@@ -121,6 +121,21 @@ The time now: {now}.",
         }
     }
     p
+}
+
+/// Which language to answer in. Mixed sentences are common ("מה ההבדל בין collected ל-managed
+/// attributes?"), and models tend to follow the last or the technical words instead of the
+/// sentence as a whole.
+fn language_rule(s: &Settings) -> String {
+    let main = if s.hebrew() { "Hebrew" } else { "English" };
+    format!(
+        "- They speak Hebrew and English and often mix them: English terms, names or a short English phrase inside a \
+Hebrew sentence. Answer in the language MOST of their words are in. English technical terms, names, an English \
+word or two, or an English phrase at the end don't make it an English sentence: a mostly-Hebrew sentence gets a \
+Hebrew reply (keep the English terms as they are). Switch to English only when most of what they said is English, \
+and switch back to Hebrew as soon as they do. Don't keep answering in English just because the last few turns \
+were. When unsure, use {main}. In Hebrew, write natural everyday Hebrew.\n"
+    )
 }
 
 impl Brain {
